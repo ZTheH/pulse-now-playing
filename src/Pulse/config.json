@@ -1,0 +1,36 @@
+{
+  "displayMs": 3200,
+  "position": "top-center",
+  "offsetX": 28,
+  "offsetY": 28,
+  "width": 400,
+  "artSize": 64,
+  "cornerRadius": 18,
+  "padding": 12,
+
+  "backgroundColor": "#E60E0E12",
+  "borderColor": "#1FFFFFFF",
+  "titleColor": "#FFFFFFFF",
+  "artistColor": "#99FFFFFF",
+  "sourceColor": "#59FFFFFF",
+
+  "accentFromArt": true,
+  "fallbackAccent": "#FF1DB954",
+  "accentWashOpacity": 0.14,
+
+  "titleFontSize": 15.0,
+  "artistFontSize": 12.5,
+  "fontFamily": "Segoe UI Variable Display, Segoe UI",
+
+  "showProgressBar": true,
+  "showSourceApp": false,
+  "showOnPlayPause": true,
+  "clickThrough": true,
+
+  "fadeInMs": 220,
+  "fadeOutMs": 320,
+  "slideDistance": 18,
+
+  "ignoredApps": [],
+  "onlyApps": []
+}
