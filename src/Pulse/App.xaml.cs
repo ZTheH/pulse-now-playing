@@ -11,6 +11,7 @@ public partial class App : Application
 
     private AppConfig _cfg = new();
     private MediaMonitor? _monitor;
+    private SpotifyTitleWatcher? _spotify;
     private OverlayWindow? _overlay;
     private TrayController? _tray;
 
@@ -46,6 +47,10 @@ public partial class App : Application
 
         _monitor = new MediaMonitor();
         _monitor.Changed += OnTrackChanged;
+
+        // Fallback for PCs where the Spotify desktop app never registers with SMTC.
+        _spotify = new SpotifyTitleWatcher(() => _monitor?.HasSessionFrom("Spotify") ?? false);
+        _spotify.Changed += OnTrackChanged;
 
         _ = StartMonitorAsync();
     }
@@ -103,6 +108,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _spotify?.Dispose();
         _monitor?.Dispose();
         _tray?.Dispose();
 

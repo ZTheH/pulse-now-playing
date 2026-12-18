@@ -56,6 +56,31 @@ public sealed class MediaMonitor : IDisposable
         await PublishAsync(silent: true).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// True when Windows currently has a media session whose source app id contains
+    /// <paramref name="fragment"/>. Used to decide whether the Spotify title fallback
+    /// is needed.
+    /// </summary>
+    public bool HasSessionFrom(string fragment)
+    {
+        try
+        {
+            var sessions = _manager?.GetSessions();
+            if (sessions == null) return false;
+
+            foreach (var s in sessions)
+            {
+                var id = s.SourceAppUserModelId ?? string.Empty;
+                if (id.Contains(fragment, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        catch
+        {
+            // Sessions can vanish mid-enumeration.
+        }
+        return false;
+    }
+
     private void OnCurrentSessionChanged(
         GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
     {
