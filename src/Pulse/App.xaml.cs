@@ -37,6 +37,7 @@ public partial class App : Application
         };
 
         _cfg = AppConfig.Load();
+        AlbumArtLookup.Enabled = _cfg.OnlineArtFallback;
 
         _overlay = new OverlayWindow(_cfg);
 
@@ -51,6 +52,8 @@ public partial class App : Application
         // Fallback for PCs where the Spotify desktop app never registers with SMTC.
         _spotify = new SpotifyTitleWatcher(() => _monitor?.HasSessionFrom("Spotify") ?? false);
         _spotify.Changed += OnTrackChanged;
+        _spotify.ArtReady += (key, art) =>
+            Dispatcher.InvokeAsync(() => _overlay?.UpdateArt(key, art), DispatcherPriority.Normal);
 
         _ = StartMonitorAsync();
     }
@@ -102,6 +105,7 @@ public partial class App : Application
     private void OnReloadRequested()
     {
         _cfg = AppConfig.Load();
+        AlbumArtLookup.Enabled = _cfg.OnlineArtFallback;
         _overlay?.ApplyConfig(_cfg);
         _tray?.ShowBalloon("Settings reloaded.");
     }

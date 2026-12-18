@@ -44,6 +44,10 @@ public sealed class AppConfig
     public bool ShowOnPlayPause { get; set; } = true;
     public bool ClickThrough { get; set; } = true;
 
+    // When the Spotify desktop app is read from its window title (no art available),
+    // look the cover up by artist + title via the public iTunes Search API.
+    public bool OnlineArtFallback { get; set; } = true;
+
     // Animation
     public int FadeInMs { get; set; } = 220;
     public int FadeOutMs { get; set; } = 320;

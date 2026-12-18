@@ -18,6 +18,7 @@ public partial class OverlayWindow : Window
     private AppConfig _cfg;
     private readonly DispatcherTimer _hideTimer;
     private bool _isShowing;
+    private string _currentKey = string.Empty;
 
     public OverlayWindow(AppConfig cfg)
     {
@@ -90,6 +91,8 @@ public partial class OverlayWindow : Window
     /// <summary>Populates the card and runs the show animation.</summary>
     public void ShowTrack(TrackInfo info)
     {
+        _currentKey = info.Key;
+
         TitleText.Text = string.IsNullOrWhiteSpace(info.Title) ? "Unknown track" : info.Title;
         ArtistText.Text = info.Artist;
         ArtistText.Visibility = string.IsNullOrWhiteSpace(info.Artist)
@@ -146,6 +149,25 @@ public partial class OverlayWindow : Window
         _hideTimer.Interval = TimeSpan.FromMilliseconds(_cfg.DisplayMs);
         _hideTimer.Start();
         _isShowing = true;
+    }
+
+    /// <summary>
+    /// Fills in album art that arrived after the card was already shown (art that
+    /// has to be looked up online). Ignored if the card has moved on to another track.
+    /// </summary>
+    public void UpdateArt(string key, byte[] art)
+    {
+        if (!_isShowing || key != _currentKey) return;
+
+        var image = Decode(art);
+        if (image == null) return;
+
+        ArtBrush.ImageSource = image;
+        ArtHolder.Visibility = Visibility.Visible;
+
+        var accent = (_cfg.AccentFromArt ? AccentExtractor.FromImage(art) : null)
+                     ?? ColorFrom(_cfg.FallbackAccent, Color.FromRgb(0x1D, 0xB9, 0x54));
+        ApplyAccent(accent);
     }
 
     private void ApplyAccent(Color accent)

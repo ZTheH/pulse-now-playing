@@ -1,6 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Pulse;
 
@@ -9,70 +13,136 @@ namespace Pulse;
 /// Windows' System Media Transport Controls (SMTC), so MediaMonitor never sees it.
 ///
 /// The Spotify desktop window title is "Artist - Title" while a track is playing
-/// and "Spotify" / "Spotify Free" / "Spotify Premium" when paused, so we read that.
-/// Read-only; nothing is sent to Spotify. No album art is available this way.
+/// and "Spotify" / "Spotify Free" / "Spotify Premium" when paused. We react to the
+/// Windows "window name changed" event, so the card appears the instant the title
+/// changes. A slow 1-second check stays as a safety net. Read-only: nothing is sent
+/// to Spotify. Album art comes from <see cref="AlbumArtLookup"/>.
 ///
-/// This is a light 1-second check, and it does nothing at all while SMTC already
-/// reports Spotify (the <c>smtcCovers</c> callback), so there is no double overlay.
+/// Must be created on the UI thread (the WinEvent hook needs its message loop).
+/// It does nothing while SMTC already reports Spotify (the <c>smtcCovers</c> callback).
 /// </summary>
 public sealed class SpotifyTitleWatcher : IDisposable
 {
     private const string ProcessName = "Spotify";
     private const string AppId = "Spotify.exe";
+    private const int PauseConfirmMs = 300;
 
     private readonly Func<bool> _smtcCovers;
-    private readonly Timer _timer;
-    private int _busy;
+    private readonly Timer _safetyNet;
+    private readonly Timer _pauseCheck;
+    private readonly object _sync = new();
     private bool _disposed;
 
     private bool _primed;
     private TrackInfo? _current;     // last track we saw playing
     private bool _wasPlaying;
-    private int _idleReads;
+    private long _idleSinceTicks;    // 0 = not idle
+
+    // WinEvent hook
+    private IntPtr _hook = IntPtr.Zero;
+    private readonly WinEventDelegate _hookProc;   // field: keeps the delegate alive
+    private readonly Dictionary<IntPtr, bool> _windowIsSpotify = new();
 
     /// <summary>Raised when the track changed, or playback was paused/resumed.</summary>
     public event Action<TrackInfo>? Changed;
 
+    /// <summary>Raised when album art for a track arrives after the card is already shown.</summary>
+    public event Action<string, byte[]>? ArtReady;
+
     public SpotifyTitleWatcher(Func<bool> smtcCovers)
     {
         _smtcCovers = smtcCovers;
-        _timer = new Timer(_ => Tick(), null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
+
+        _hookProc = OnWinEvent;
+        try
+        {
+            _hook = SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE,
+                IntPtr.Zero, _hookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        catch
+        {
+            _hook = IntPtr.Zero;   // the safety-net timer still works
+        }
+
+        _pauseCheck = new Timer(_ => Poll(), null, Timeout.Infinite, Timeout.Infinite);
+        _safetyNet = new Timer(_ => Poll(), null, TimeSpan.FromMilliseconds(500), TimeSpan.FromSeconds(1));
     }
 
-    private void Tick()
+    // ---- event path (UI thread) -------------------------------------------------
+
+    private void OnWinEvent(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild,
+                            uint thread, uint time)
     {
-        if (_disposed) return;
-        if (Interlocked.Exchange(ref _busy, 1) == 1) return;
+        if (_disposed || idObject != OBJID_WINDOW || hwnd == IntPtr.Zero) return;
 
         try
         {
-            if (_smtcCovers())
-            {
-                // Windows already tells us about Spotify; stay out of the way and
-                // forget our state so we re-prime silently if SMTC ever drops it.
-                _primed = false;
-                _current = null;
-                _wasPlaying = false;
-                _idleReads = 0;
-                return;
-            }
+            if (!IsSpotifyWindow(hwnd)) return;
+            if (_smtcCovers()) { ResetState(); return; }
 
-            var title = ReadWindowTitle();
-            if (title == null)
-            {
-                // Spotify not running: treat like idle.
-                title = string.Empty;
-            }
+            var sb = new StringBuilder(512);
+            GetWindowText(hwnd, sb, sb.Capacity);
+            var title = sb.ToString().Trim();
+            if (title.Length == 0) return;
 
             Evaluate(title);
         }
         catch
         {
+            // Never let a cosmetic hook throw into the message loop.
+        }
+    }
+
+    private bool IsSpotifyWindow(IntPtr hwnd)
+    {
+        if (_windowIsSpotify.TryGetValue(hwnd, out var known)) return known;
+
+        bool result = false;
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid != 0)
+            {
+                using var p = Process.GetProcessById((int)pid);
+                result = p.ProcessName.Equals(ProcessName, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        catch
+        {
+            result = false;
+        }
+
+        if (_windowIsSpotify.Count > 2000) _windowIsSpotify.Clear();
+        _windowIsSpotify[hwnd] = result;
+        return result;
+    }
+
+    // ---- polling path (thread pool) ---------------------------------------------
+
+    private void Poll()
+    {
+        if (_disposed) return;
+
+        try
+        {
+            if (_smtcCovers()) { ResetState(); return; }
+            Evaluate(ReadWindowTitle() ?? string.Empty);
+        }
+        catch
+        {
             // A cosmetic fallback must never take the app down.
         }
-        finally
+    }
+
+    private void ResetState()
+    {
+        lock (_sync)
         {
-            Interlocked.Exchange(ref _busy, 0);
+            _primed = false;
+            _current = null;
+            _wasPlaying = false;
+            _idleSinceTicks = 0;
         }
     }
 
@@ -101,57 +171,114 @@ public sealed class SpotifyTitleWatcher : IDisposable
         }
     }
 
+    // ---- state machine ----------------------------------------------------------
+
     private void Evaluate(string windowTitle)
     {
-        var parsed = Parse(windowTitle);   // null => idle / paused / not a track
+        TrackInfo? toRaise = null;
+        TrackInfo? fetchArtFor = null;
 
-        if (parsed != null)
+        lock (_sync)
         {
-            _idleReads = 0;
+            var parsed = Parse(windowTitle);   // null => idle / paused / not a track
 
-            var track = new TrackInfo
+            if (parsed != null)
             {
-                Title = parsed.Value.Title,
-                Artist = parsed.Value.Artist,
-                AppId = AppId,
-                IsPlaying = true
-            };
+                _idleSinceTicks = 0;
 
-            var trackChanged = _current == null || _current.Key != track.Key;
-            var resumed = !_wasPlaying;
+                AlbumArtLookup.TryGetCached(parsed.Value.Artist, parsed.Value.Title, out var cachedArt);
 
-            _current = track;
-            _wasPlaying = true;
+                var track = new TrackInfo
+                {
+                    Title = parsed.Value.Title,
+                    Artist = parsed.Value.Artist,
+                    AppId = AppId,
+                    IsPlaying = true,
+                    Art = cachedArt
+                };
 
-            if (!_primed)
+                var trackChanged = _current == null || _current.Key != track.Key;
+                var resumed = !_wasPlaying;
+
+                _current = track;
+                _wasPlaying = true;
+
+                if (!_primed)
+                {
+                    _primed = true;   // already playing when we started: stay quiet
+                    return;
+                }
+
+                if (trackChanged || resumed)
+                {
+                    toRaise = track;
+                    if (cachedArt == null) fetchArtFor = track;
+                }
+            }
+            else
             {
-                _primed = true;   // already playing when we started: stay quiet
-                return;
+                if (!_primed)
+                {
+                    _primed = true;
+                    return;
+                }
+
+                if (_wasPlaying && _current != null)
+                {
+                    var now = DateTime.UtcNow.Ticks;
+
+                    if (_idleSinceTicks == 0)
+                    {
+                        // First idle sighting: confirm shortly, so a momentary
+                        // "Spotify" title between tracks is not reported as a pause.
+                        _idleSinceTicks = now;
+                        _pauseCheck.Change(PauseConfirmMs, Timeout.Infinite);
+                    }
+                    else if (now - _idleSinceTicks >= TimeSpan.FromMilliseconds(PauseConfirmMs - 20).Ticks)
+                    {
+                        _wasPlaying = false;
+                        toRaise = new TrackInfo
+                        {
+                            Title = _current.Title,
+                            Artist = _current.Artist,
+                            AppId = AppId,
+                            IsPlaying = false,
+                            Art = _current.Art
+                        };
+                    }
+                }
+            }
+        }
+
+        if (toRaise != null) Changed?.Invoke(toRaise);
+        if (fetchArtFor != null) _ = FetchArtAsync(fetchArtFor);
+    }
+
+    private async Task FetchArtAsync(TrackInfo track)
+    {
+        try
+        {
+            var art = await AlbumArtLookup.GetAsync(track.Artist, track.Title).ConfigureAwait(false);
+            if (art == null || _disposed) return;
+
+            lock (_sync)
+            {
+                if (_current != null && _current.Key == track.Key)
+                    _current = new TrackInfo
+                    {
+                        Title = _current.Title,
+                        Artist = _current.Artist,
+                        AppId = _current.AppId,
+                        IsPlaying = _current.IsPlaying,
+                        Art = art
+                    };
             }
 
-            if (trackChanged || resumed) Changed?.Invoke(track);
-            return;
+            ArtReady?.Invoke(track.Key, art);
         }
-
-        // Idle title. Require two in a row so a momentary "Spotify" title while
-        // tracks switch is not reported as a pause.
-        _idleReads++;
-        if (!_primed)
+        catch
         {
-            _primed = true;
-            return;
-        }
-
-        if (_idleReads >= 2 && _wasPlaying && _current != null)
-        {
-            _wasPlaying = false;
-            Changed?.Invoke(new TrackInfo
-            {
-                Title = _current.Title,
-                Artist = _current.Artist,
-                AppId = AppId,
-                IsPlaying = false
-            });
+            // No art is fine.
         }
     }
 
@@ -181,6 +308,38 @@ public sealed class SpotifyTitleWatcher : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _timer.Dispose();
+
+        try
+        {
+            if (_hook != IntPtr.Zero) UnhookWinEvent(_hook);
+        }
+        catch { }
+
+        _safetyNet.Dispose();
+        _pauseCheck.Dispose();
     }
+
+    // ---- native -----------------------------------------------------------------
+
+    private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
+    private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+    private const int OBJID_WINDOW = 0;
+
+    private delegate void WinEventDelegate(
+        IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild,
+        uint dwEventThread, uint dwmsEventTime);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(
+        uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc,
+        uint idProcess, uint idThread, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }
