@@ -11,6 +11,8 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write   # needed to attach Pulse.exe to the GitHub release
 
     steps:
       - uses: actions/checkout@v4
